@@ -538,19 +538,22 @@ class TestFastMcpDependencyFloor:
         m = re.search(r'"(fastmcp[^"]*)"', text)
         assert m, "fastmcp dependency spec not found in pyproject.toml"
         req = Requirement(m.group(1))
-        # Every version satisfying the declared specifier must be >= 3.2.0.
         assert not req.specifier.contains(Version("3.1.0")), (
             "fastmcp floor permits versions vulnerable to CVE-2026-32871 "
             "(SSRF/path traversal, fixed in 3.2.0)"
         )
-        assert req.specifier.contains(Version("3.2.0"))
+        # GHSA-8wrm-97hg-3347 is fixed in 3.4.14 on the 3.x line.
+        assert not req.specifier.contains(Version("3.4.13"))
+        assert req.specifier.contains(Version("3.4.14"))
+        assert not req.specifier.contains(Version("4.0.0"))
 
-    def test_installed_fastmcp_meets_floor(self) -> None:
+    @pytest.mark.parametrize("package", ["fastmcp", "fastmcp-slim"])
+    def test_installed_fastmcp_meets_floor(self, package: str) -> None:
         from importlib.metadata import version
 
         from packaging.version import Version
 
-        assert Version(version("fastmcp")) >= Version("3.2.0")
+        assert Version("3.4.14") <= Version(version(package)) < Version("4")
 
 
 class TestDataDirPermissions:
