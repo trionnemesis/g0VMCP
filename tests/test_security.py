@@ -516,14 +516,27 @@ class TestSSEPortValidation:
 class TestFastMcpDependencyFloor:
     """Verify pyproject.toml's fastmcp floor excludes known-vulnerable releases.
 
-    fastmcp < 3.2.0 is affected by CVE-2026-32871 (critical, CVSS 9.8 —
-    unescaped path-parameter substitution in the OpenAPI provider's
-    buildurl() enabling SSRF/path traversal) and requires >= 3.2.0 for the
-    related OAuth confused-deputy / credential-forwarding fixes. This repo's
-    server.py builds tools directly (no OpenAPI-from-spec, no OAuth
-    provider), so the vulnerable code paths are not reachable today — but
-    the dependency floor should not silently permit installing a
-    known-vulnerable version in a future/fresh environment.
+    Two advisories set this floor:
+
+    - fastmcp < 3.2.0: CVE-2026-32871 (critical, CVSS 9.8 — unescaped
+      path-parameter substitution in the OpenAPI provider's buildurl()
+      enabling SSRF/path traversal), plus the related OAuth confused-deputy /
+      credential-forwarding fixes. This repo's server.py builds tools
+      directly (no OpenAPI-from-spec, no OAuth provider), so those paths are
+      not reachable here.
+    - fastmcp >= 3.4.3, < 3.4.14: GHSA-8wrm-97hg-3347 (high, CWE-346 /
+      CWE-1188 — host_origin_protection was off by default and the MCP SDK's
+      own DNS-rebinding check was disabled, so an unauthenticated HTTP/SSE
+      server started via run() on a loopback host accepted any Host and
+      Origin, letting a malicious web page reach it by DNS rebinding).
+      Unlike the first, this one IS reachable: mcp_server/__main__.py runs
+      `mcp.run(transport="sse", ...)` with no authentication when
+      G0VMCP_TRANSPORT=sse. Binding to 127.0.0.1 does not mitigate DNS
+      rebinding. Fixed in 3.4.14, which defaults loopback runs to
+      host_origin_protection="auto".
+
+    The declared floor must therefore exclude both ranges so a fresh
+    environment cannot resolve a known-vulnerable release.
     """
 
     def test_pyproject_floor_excludes_vulnerable_fastmcp(self) -> None:
@@ -538,19 +551,41 @@ class TestFastMcpDependencyFloor:
         m = re.search(r'"(fastmcp[^"]*)"', text)
         assert m, "fastmcp dependency spec not found in pyproject.toml"
         req = Requirement(m.group(1))
-        # Every version satisfying the declared specifier must be >= 3.2.0.
+        # Every version satisfying the declared specifier must be >= 3.4.14.
         assert not req.specifier.contains(Version("3.1.0")), (
             "fastmcp floor permits versions vulnerable to CVE-2026-32871 "
             "(SSRF/path traversal, fixed in 3.2.0)"
         )
-        assert req.specifier.contains(Version("3.2.0"))
+        for vulnerable in ("3.4.3", "3.4.11", "3.4.13"):
+            assert not req.specifier.contains(Version(vulnerable)), (
+                f"fastmcp floor permits {vulnerable}, vulnerable to "
+                "GHSA-8wrm-97hg-3347 (DNS rebinding against an "
+                "unauthenticated loopback SSE server, fixed in 3.4.14)"
+            )
+        assert req.specifier.contains(Version("3.4.14"))
 
     def test_installed_fastmcp_meets_floor(self) -> None:
         from importlib.metadata import version
 
         from packaging.version import Version
 
-        assert Version(version("fastmcp")) >= Version("3.2.0")
+        assert Version(version("fastmcp")) >= Version("3.4.14"), (
+            "installed fastmcp is vulnerable to GHSA-8wrm-97hg-3347"
+        )
+
+    def test_installed_fastmcp_slim_meets_floor(self) -> None:
+        """fastmcp-slim carries the same vulnerable server code as fastmcp."""
+        from importlib.metadata import PackageNotFoundError, version
+
+        from packaging.version import Version
+
+        try:
+            installed = version("fastmcp-slim")
+        except PackageNotFoundError:
+            pytest.skip("fastmcp-slim is not installed")
+        assert Version(installed) >= Version("3.4.14"), (
+            "installed fastmcp-slim is vulnerable to GHSA-8wrm-97hg-3347"
+        )
 
 
 class TestDataDirPermissions:
@@ -569,3 +604,47 @@ class TestDataDirPermissions:
         _resolve_db_path()
         data_dir = tmp_path / ".g0vmcp"
         assert data_dir.stat().st_mode & 0o777 == 0o700
+
+
+class TestAuditedTransitiveDependencyFloors:
+    """Verify locked transitive dependencies stay above known-vulnerable releases.
+
+    Both packages are transitive (dnspython via email-validator;
+    opentelemetry-api as an optional extra of fastmcp-slim) and neither is
+    imported by this project, so the vulnerable code paths are not reachable
+    from g0vmcp today. These assertions exist so a future lockfile refresh
+    cannot silently reintroduce an audited-vulnerable version.
+
+    - dnspython < 2.9.2: CVE-2026-128089 (CWE-400, CVSS 7.5) — unbounded WKS
+      service number in from_text() resizes a bitmap, so attacker-controlled
+      zonefile *text* can exhaust memory/CPU. g0vmcp never parses zonefiles.
+    - opentelemetry-api < 1.45.2: CVE-2026-126360 (CWE-1333, CVSS 5.3) —
+      quadratic-time backtracking in TraceContextTextMapPropagator.extract()
+      on a malformed traceparent. Requires a carrier preserving embedded
+      newlines; g0vmcp enables no OTel propagator.
+    """
+
+    def test_dnspython_above_cve_2026_128089(self) -> None:
+        from importlib.metadata import version
+
+        from packaging.version import Version
+
+        assert Version(version("dnspython")) >= Version("2.9.2"), (
+            "dnspython < 2.9.2 is affected by CVE-2026-128089 "
+            "(uncontrolled resource consumption in the WKS record parser)"
+        )
+
+    def test_opentelemetry_api_above_cve_2026_126360(self) -> None:
+        from importlib.metadata import PackageNotFoundError, version
+
+        from packaging.version import Version
+
+        try:
+            installed = version("opentelemetry-api")
+        except PackageNotFoundError:
+            pytest.skip("opentelemetry-api is an optional extra and is not installed")
+
+        assert Version(installed) >= Version("1.45.2"), (
+            "opentelemetry-api < 1.45.2 is affected by CVE-2026-126360 "
+            "(ReDoS in traceparent parsing)"
+        )
