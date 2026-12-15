@@ -569,3 +569,47 @@ class TestDataDirPermissions:
         _resolve_db_path()
         data_dir = tmp_path / ".g0vmcp"
         assert data_dir.stat().st_mode & 0o777 == 0o700
+
+
+class TestAuditedTransitiveDependencyFloors:
+    """Verify locked transitive dependencies stay above known-vulnerable releases.
+
+    Both packages are transitive (dnspython via email-validator;
+    opentelemetry-api as an optional extra of fastmcp-slim) and neither is
+    imported by this project, so the vulnerable code paths are not reachable
+    from g0vmcp today. These assertions exist so a future lockfile refresh
+    cannot silently reintroduce an audited-vulnerable version.
+
+    - dnspython < 2.9.2: CVE-2026-128089 (CWE-400, CVSS 7.5) — unbounded WKS
+      service number in from_text() resizes a bitmap, so attacker-controlled
+      zonefile *text* can exhaust memory/CPU. g0vmcp never parses zonefiles.
+    - opentelemetry-api < 1.45.2: CVE-2026-126360 (CWE-1333, CVSS 5.3) —
+      quadratic-time backtracking in TraceContextTextMapPropagator.extract()
+      on a malformed traceparent. Requires a carrier preserving embedded
+      newlines; g0vmcp enables no OTel propagator.
+    """
+
+    def test_dnspython_above_cve_2026_128089(self) -> None:
+        from importlib.metadata import version
+
+        from packaging.version import Version
+
+        assert Version(version("dnspython")) >= Version("2.9.2"), (
+            "dnspython < 2.9.2 is affected by CVE-2026-128089 "
+            "(uncontrolled resource consumption in the WKS record parser)"
+        )
+
+    def test_opentelemetry_api_above_cve_2026_126360(self) -> None:
+        from importlib.metadata import PackageNotFoundError, version
+
+        from packaging.version import Version
+
+        try:
+            installed = version("opentelemetry-api")
+        except PackageNotFoundError:
+            pytest.skip("opentelemetry-api is an optional extra and is not installed")
+
+        assert Version(installed) >= Version("1.45.2"), (
+            "opentelemetry-api < 1.45.2 is affected by CVE-2026-126360 "
+            "(ReDoS in traceparent parsing)"
+        )
