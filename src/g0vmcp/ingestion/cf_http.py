@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 
 from g0vmcp.contracts import BlockedError
-from g0vmcp.ingestion.http import Resp
+from g0vmcp.ingestion.http import Resp, is_safe_relative_path
 
 _BASE = "https://web.pcc.gov.tw"
 _UA = (
@@ -134,7 +134,7 @@ class CloudflareAwareHttpGetter:
         if not m:
             return False  # 找不到驗證 URL → 非速率封鎖,結構異常,不重試
         path = _htmllib.unescape(m.group(1))
-        if not path.startswith("/") or "//" in path or "@" in path:
+        if not is_safe_relative_path(path):
             return False
         self._sleep(_GATE_WAIT_SECONDS)  # 尊重速率限制的計時等候
         self._raw_get(_BASE + path)

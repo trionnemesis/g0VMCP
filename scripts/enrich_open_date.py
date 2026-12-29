@@ -31,8 +31,10 @@ from selectolax.parser import HTMLParser
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from g0vmcp.contracts import Money
+from g0vmcp.contracts import BlockedError, Money
+from g0vmcp.ingestion.cf_http import _BoundedRedirectHandler, _read_capped_bytes
 from g0vmcp.ingestion.fetcher import _parse_money, _parse_roc_datetime
+from g0vmcp.ingestion.http import is_safe_relative_path
 from g0vmcp.repository import build_repositories
 
 DB_PATH = str(Path(__file__).resolve().parents[1] / "g0vmcp.db")
@@ -88,16 +90,25 @@ def _parse_int(text: str) -> Optional[int]:
 # 共用 cookie jar:PCC 對密集請求會回計時閘門頁(/tps/validate),
 # 通過後設驗證 cookie;沿用同一 opener 才能保留。
 _OPENER = urllib.request.build_opener(
-    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+    _BoundedRedirectHandler(),
 )
 _GATE_RE = re.compile(r'id="url"[^>]*value="([^"]*)"')
 _GATE_MAX_RETRY = 3
 
 
+def _read_capped(r, url: str) -> str:
+    """讀取回應但不超過上限;超量即中止(CWE-400)。與 src/ 同一實作。"""
+    try:
+        return _read_capped_bytes(r, url).decode("utf-8", "replace")
+    except BlockedError as exc:
+        raise _RateLimitedError(str(exc)) from exc
+
+
 def _raw_get(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": _UA})
     with _OPENER.open(req, timeout=40) as r:
-        return r.read().decode("utf-8", "replace")
+        return _read_capped(r, url)
 
 
 def _is_gate(html: str) -> bool:
@@ -109,8 +120,11 @@ def _pass_gate(html: str) -> bool:
     m = _GATE_RE.search(html)
     if not m:
         return False
+    path = _htmllib.unescape(m.group(1))
+    if not is_safe_relative_path(path):
+        return False  # 遠端給的閘門 URL 會換掉主機 → 不跟隨,視為結構異常
     time.sleep(3)  # 尊重速率限制的計時等候
-    _raw_get(_BASE + _htmllib.unescape(m.group(1)))
+    _raw_get(_BASE + path)
     return True
 
 
@@ -135,14 +149,14 @@ def _http_post(url: str, data: dict) -> str:
         headers={"User-Agent": _UA, "Content-Type": "application/x-www-form-urlencoded"},
     )
     with _OPENER.open(req, timeout=40) as r:
-        html = r.read().decode("utf-8", "replace")
+        html = _read_capped(r, url)
     for _ in range(_GATE_MAX_RETRY):
         if not _is_gate(html):
             return html
         if not _pass_gate(html):
             break
         with _OPENER.open(req, timeout=40) as r:
-            html = r.read().decode("utf-8", "replace")
+            html = _read_capped(r, url)
     return html
 
 
@@ -173,6 +187,8 @@ def fetch_open_date(job_number: str) -> Optional[dict]:
         href = link.attributes.get("href") if link else None
         if not href:
             continue
+        if not is_safe_relative_path(href):
+            continue  # 明細頁連結會換掉主機 → 跳過這列,不對外發請求
         fields = extract_open_fields(_http_get(f"{_BASE}{href}"))
         if fields["open_date"] is not None:
             return fields
