@@ -43,3 +43,104 @@ def test_extract_open_date_parses_roc_datetime(html: str):
 def test_extract_returns_none_open_date_when_absent():
     fields = extract_open_fields("<table><tr><td>機關名稱</td><td>X署</td></tr></table>")
     assert fields["open_date"] is None
+
+
+# ── Security regressions: the script's own HTTP path (CWE-918 / CWE-400) ─────
+#
+# src/g0vmcp/ingestion/{cf_http,fetcher}.py were hardened against host-swapping
+# hrefs and unbounded response reads; scripts/enrich_open_date.py performs the
+# same urllib fetches and was left behind. These tests pin the script to the
+# same guarantees so the two cannot drift apart again.
+
+import enrich_open_date as eod
+
+
+class TestScriptUrlPinning:
+    """`_BASE + path` must not be steerable off web.pcc.gov.tw."""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "@evil.example/x",       # userinfo -> host becomes evil.example
+            "//evil.example/x",      # protocol-relative
+            "/a//evil.example",      # embedded "//"
+            "tpam?x=1",              # no leading slash -> glued onto the host
+            "\tevil",                # stripped by urllib, glued onto the host
+        ],
+    )
+    def test_unsafe_gate_path_is_not_followed(self, path, monkeypatch):
+        """_pass_gate must refuse a remote-supplied URL that changes the host."""
+        calls: list[str] = []
+        monkeypatch.setattr(eod, "_raw_get", lambda url: calls.append(url) or "")
+        monkeypatch.setattr(eod.time, "sleep", lambda _s: None)
+
+        html = f'<input id="url" value="{path}"/>'
+        assert eod._pass_gate(html) is False
+        assert calls == [], f"followed an unsafe gate URL: {calls}"
+
+    def test_safe_gate_path_is_followed(self, monkeypatch):
+        """A plain absolute path still works — the guard must not break the flow."""
+        calls: list[str] = []
+        monkeypatch.setattr(eod, "_raw_get", lambda url: calls.append(url) or "")
+        monkeypatch.setattr(eod.time, "sleep", lambda _s: None)
+
+        assert eod._pass_gate('<input id="url" value="/tps/validate/check?t=abc"/>') is True
+        assert calls == ["https://web.pcc.gov.tw/tps/validate/check?t=abc"]
+
+    def test_unsafe_detail_href_is_skipped(self, monkeypatch):
+        """A host-swapping tpam href must be skipped, not fetched."""
+        fetched: list[str] = []
+        monkeypatch.setattr(
+            eod,
+            "_http_post",
+            lambda url, data: (
+                "<table><tr>"
+                "<td>JOB-1</td><td>公開招標</td>"
+                '<td><a href="@evil.example/tpam/detail">link</a></td>'
+                "</tr></table>"
+            ),
+        )
+        monkeypatch.setattr(eod, "_http_get", lambda url: fetched.append(url) or "")
+
+        assert eod.fetch_open_date("JOB-1") is None
+        assert fetched == [], f"fetched an off-host detail page: {fetched}"
+
+
+class TestScriptResponseCap:
+    """Responses must be read with a size cap (CWE-400)."""
+
+    class _HugeResponse:
+        """Pretends to be an arbitrarily large upstream response."""
+
+        def __init__(self) -> None:
+            self.closed = False
+
+        def read(self, amt=None):
+            size = eod._read_capped_bytes.__globals__["MAX_RESPONSE_BYTES"] + 1
+            return b"A" * (amt if amt is not None and 0 <= amt < size else size)
+
+        def close(self):
+            self.closed = True
+
+    def test_oversized_response_is_aborted(self):
+        resp = self._HugeResponse()
+        with pytest.raises(eod._RateLimitedError, match="exceeds"):
+            eod._read_capped(resp, "https://web.pcc.gov.tw/x")
+        assert resp.closed, "oversized response was not closed"
+
+    def test_normal_response_is_returned(self):
+        class _Small:
+            def read(self, amt=None):
+                return "機關名稱".encode("utf-8")
+
+            def close(self):
+                pass
+
+        assert eod._read_capped(_Small(), "https://web.pcc.gov.tw/x") == "機關名稱"
+
+    def test_opener_bounds_redirect_bodies(self):
+        from g0vmcp.ingestion.cf_http import _BoundedRedirectHandler
+
+        assert any(
+            isinstance(h, _BoundedRedirectHandler) for h in eod._OPENER.handlers
+        ), "shared opener does not cap bodies drained while following redirects"

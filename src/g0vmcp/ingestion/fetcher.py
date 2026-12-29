@@ -20,7 +20,7 @@ from g0vmcp.contracts import (
     ProcurementProfile,
     TenderId,
 )
-from g0vmcp.ingestion.http import HttpGetter
+from g0vmcp.ingestion.http import HttpGetter, is_safe_relative_path
 
 # web.pcc.gov.tw 端點 — 僅作 URL 組裝;實際 I/O 走注入的 getter。
 _BASE = "https://web.pcc.gov.tw"
@@ -152,7 +152,7 @@ class PccHttpFetcher:
                 break
         if not href:
             raise RuntimeError(f"no tpam detail link for {job_number}")
-        if not href.startswith("/") or "//" in href or "@" in href:
+        if not is_safe_relative_path(href):
             raise RuntimeError(f"unexpected detail href for {job_number}: must be relative path")
         detail_url = f"{_BASE}{href}"
         detail_resp = await self._http(detail_url)

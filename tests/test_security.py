@@ -569,3 +569,86 @@ class TestDataDirPermissions:
         _resolve_db_path()
         data_dir = tmp_path / ".g0vmcp"
         assert data_dir.stat().st_mode & 0o777 == 0o700
+
+
+# ── 11. traceparent ReDoS via MCP request _meta (CWE-1333) ──────────────────
+
+
+class TestTraceparentParsingBounded:
+    """Verify crafted `_meta.traceparent` cannot stall the server's event loop.
+
+    opentelemetry-api < 1.45.2 (CVE-2026-126360) compiles the W3C traceparent
+    header as ``^[ \\t]*(..)-(..)-(..)-(..)(-.*)?[ \\t]*$``. On a value that
+    matches the fixed prefix but cannot satisfy the trailing ``$``, the greedy
+    ``.*`` and ``[ \\t]*`` backtrack against each other, giving quadratic
+    parse time.
+
+    This is reachable from any MCP client: fastmcp's ``server_span()`` calls
+    ``_get_parent_trace_context()`` -> ``propagate.extract()`` on every request
+    whose ``_meta`` carries a traceparent, and that call is not gated behind a
+    telemetry-enabled flag. Measured on the vulnerable pin, a 64 KiB value
+    blocked a ``search_tenders`` call for ~13.7 s (128 KiB: ~52 s at the
+    propagator). 1.45.2 adds a 512-character cap and makes the tail
+    non-backtracking, rejecting such values in well under a millisecond.
+
+    The timing assertions use a budget ~25x above the patched measurement so
+    they stay stable on slow CI runners while still failing outright if the
+    quadratic behaviour returns.
+    """
+
+    # A syntactically valid traceparent prefix, then a long tab run and a
+    # newline the trailing `$` can never consume -> forces full backtracking.
+    _VALID = "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+
+    @classmethod
+    def _payload(cls, tabs: int) -> str:
+        return cls._VALID + "-" + "\t" * tabs + "\n" + "x"
+
+    def test_installed_opentelemetry_api_is_patched(self) -> None:
+        from importlib.metadata import version
+
+        from packaging.version import Version
+
+        assert Version(version("opentelemetry-api")) >= Version("1.45.2"), (
+            "opentelemetry-api < 1.45.2 is vulnerable to CVE-2026-126360 "
+            "(quadratic traceparent parsing, CWE-1333)"
+        )
+
+    def test_propagator_rejects_oversized_traceparent_quickly(self) -> None:
+        import time
+
+        from opentelemetry.trace.propagation.tracecontext import (
+            TraceContextTextMapPropagator,
+        )
+
+        propagator = TraceContextTextMapPropagator()
+        start = time.perf_counter()
+        propagator.extract({"traceparent": self._payload(128_000)})
+        elapsed = time.perf_counter() - start
+        assert elapsed < 2.0, (
+            f"traceparent parsing took {elapsed:.1f}s on a 128 KiB value; "
+            "quadratic backtracking (CVE-2026-126360) appears to be back"
+        )
+
+    async def test_mcp_tool_call_with_crafted_traceparent_is_bounded(self) -> None:
+        """End-to-end: a crafted traceparent must not stall a real tool call."""
+        import time
+
+        from fastmcp import Client
+
+        from g0vmcp.mcp_server.server import build_mcp
+
+        service = TenderQueryService(FakeTenderRepo([]), FakeVendorRepo())
+        mcp = build_mcp(service)
+        async with Client(mcp) as client:
+            start = time.perf_counter()
+            result = await client.call_tool(
+                "search_tenders", {}, meta={"traceparent": self._payload(64_000)}
+            )
+            elapsed = time.perf_counter() - start
+        # The call must still succeed (the guard rejects the header, not the request).
+        assert result.data == []
+        assert elapsed < 2.0, (
+            f"search_tenders took {elapsed:.1f}s with a 64 KiB crafted "
+            "traceparent; the event loop is stalling on header parsing"
+        )

@@ -48,8 +48,9 @@ jobs:
         run: python -m pip install "bandit>=1.7"
 
       # -ll = 只讓 Medium 以上失敗;Low 噪音(assert、random jitter)仍列出供人工檢視
+      # scripts/ 也掃:它自己發 urllib 請求,漏掃過一輪 SSRF/無上限讀取
       - name: Run bandit
-        run: python -m bandit -r src -ll
+        run: python -m bandit -r src scripts -ll
 
   audit:
     name: pip-audit (dependency vulnerabilities)
